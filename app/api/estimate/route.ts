@@ -9,17 +9,33 @@ export async function POST(req: Request) {
     const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!);
     const { data: { user }, error } = await sb.auth.getUser(token);
     if (error || !user) return NextResponse.json({ error: 'Sessão inválida.' }, { status: 401 });
-    const { description } = await req.json();
+    const { description, defaultType } = await req.json();
     if (typeof description !== 'string' || !description.trim() || description.length > 2000) return NextResponse.json({ error: 'Descreva a refeição (máximo 2.000 caracteres).' }, { status: 400 });
     if (!process.env.OPENAI_API_KEY) return NextResponse.json({ error: 'A chave da API de IA ainda não foi configurada.' }, { status: 503 });
     const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const fallbackType = typeof defaultType === 'string' && defaultType.trim() ? defaultType.trim() : 'Outras';
     const completion = await openai.chat.completions.create({ model: process.env.OPENAI_MODEL || 'gpt-4o-mini', temperature: 0.2, response_format: { type: 'json_object' }, messages: [
-      { role: 'system', content: 'Você é um assistente de estimativa nutricional. Use porções típicas brasileiras quando quantidades não forem informadas. Estime cada alimento separadamente. Retorne JSON com a chave itens: array de objetos {nome,qtd,kcal,p,c,g}. p, c e g são gramas de proteína, carboidrato e gordura. kcal e macros devem ser números. Não invente precisão clínica; são estimativas.' },
-      { role: 'user', content: `Estime esta refeição: ${description}` }
+      { role: 'system', content: `Você é um assistente de estimativa nutricional. Use porções típicas brasileiras quando quantidades não forem informadas. Se o usuário descrever mais de uma refeição (ex.: linhas diferentes ou momentos como café da manhã, almoço, lanche, jantar), separe cada refeição. Retorne JSON com a chave refeicoes: array de objetos {tipo, txt, itens}. tipo deve ser um de: "Café da manhã", "Almoço", "Lanche", "Jantar", "Outras" (use "${fallbackType}" se não ficar claro). txt é um resumo curto daquela refeição. itens é array de {nome,qtd,kcal,p,c,g} onde p, c e g são gramas de proteína, carboidrato e gordura, e kcal e macros são números. Não invente precisão clínica; são estimativas.` },
+      { role: 'user', content: `Estime: ${description}` }
     ]});
     const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
-    const items = Array.isArray(parsed.itens) ? parsed.itens.slice(0, 40).map((i: Record<string, unknown>) => ({ nome: String(i.nome || 'Alimento').slice(0,80), qtd: String(i.qtd || '').slice(0,60), kcal: Math.max(0, Math.round(Number(i.kcal)||0)), p: Math.max(0,Math.round(Number(i.p)||0)), c: Math.max(0,Math.round(Number(i.c)||0)), g: Math.max(0,Math.round(Number(i.g)||0)) })) : [];
-    if (!items.length) throw new Error('A IA não retornou itens válidos.');
-    return NextResponse.json({ itens: items });
+    const rawMeals = Array.isArray(parsed.refeicoes) ? parsed.refeicoes : (Array.isArray(parsed.itens) ? [{ tipo: fallbackType, txt: description.trim(), itens: parsed.itens }] : []);
+    const refeicoes = rawMeals.slice(0, 10).map((m: Record<string, unknown>) => {
+      const itens = Array.isArray(m.itens) ? m.itens.slice(0, 40).map((i: Record<string, unknown>) => ({
+        nome: String(i.nome || 'Alimento').slice(0, 80),
+        qtd: String(i.qtd || '').slice(0, 60),
+        kcal: Math.max(0, Math.round(Number(i.kcal) || 0)),
+        p: Math.max(0, Math.round(Number(i.p) || 0)),
+        c: Math.max(0, Math.round(Number(i.c) || 0)),
+        g: Math.max(0, Math.round(Number(i.g) || 0)),
+      })) : [];
+      return {
+        tipo: String(m.tipo || fallbackType).slice(0, 30),
+        txt: String(m.txt || description.trim()).slice(0, 300),
+        itens,
+      };
+    }).filter((m: { itens: unknown[] }) => m.itens.length > 0);
+    if (!refeicoes.length) throw new Error('A IA não retornou itens válidos.');
+    return NextResponse.json({ refeicoes, itens: refeicoes[0].itens });
   } catch (e) { console.error(e); return NextResponse.json({ error: 'Não foi possível estimar. Tente detalhar melhor os alimentos e quantidades.' }, { status: 500 }); }
 }
