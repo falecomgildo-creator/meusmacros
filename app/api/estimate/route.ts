@@ -15,7 +15,7 @@ export async function POST(req: Request) {
     const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
     const fallbackType = typeof defaultType === 'string' && defaultType.trim() ? defaultType.trim() : 'Outras';
     const completion = await openai.chat.completions.create({ model: process.env.OPENAI_MODEL || 'gpt-4o-mini', temperature: 0.2, response_format: { type: 'json_object' }, messages: [
-      { role: 'system', content: `Você é um assistente de estimativa nutricional. Use porções típicas brasileiras quando quantidades não forem informadas. Se o usuário descrever mais de uma refeição (ex.: linhas diferentes ou momentos como café da manhã, almoço, lanche, jantar), separe cada refeição. Retorne JSON com a chave refeicoes: array de objetos {tipo, txt, itens}. tipo deve ser um de: "Café da manhã", "Almoço", "Lanche", "Jantar", "Outras" (use "${fallbackType}" se não ficar claro). txt é um resumo curto daquela refeição. itens é array de {nome,qtd,kcal,p,c,g} onde p, c e g são gramas de proteína, carboidrato e gordura, e kcal e macros são números. Não invente precisão clínica; são estimativas.` },
+      { role: 'system', content: `Você é um assistente de estimativa nutricional. Use porções típicas brasileiras quando quantidades não forem informadas. Se o usuário descrever mais de uma refeição (ex.: linhas diferentes ou momentos como café da manhã, almoço, lanche, jantar), separe cada refeição. Retorne JSON com a chave refeicoes: array de objetos {tipo, txt, itens}. tipo deve ser um de: "Café da manhã", "Almoço", "Lanche", "Jantar", "Outras" (use "${fallbackType}" se não ficar claro). txt é um resumo curto daquela refeição. itens é array de {nome,qtd,gr,kcal,p,c,g} onde gr é o peso numérico estimado em gramas (ex.: 100), p, c e g são gramas de proteína, carboidrato e gordura (podem ter 1 casa decimal), e kcal é número inteiro. Não invente precisão clínica; são estimativas.` },
       { role: 'user', content: `Estime: ${description}` }
     ]});
     const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
@@ -24,10 +24,11 @@ export async function POST(req: Request) {
       const itens = Array.isArray(m.itens) ? m.itens.slice(0, 40).map((i: Record<string, unknown>) => ({
         nome: String(i.nome || 'Alimento').slice(0, 80),
         qtd: String(i.qtd || '').slice(0, 60),
+        gr: Math.max(0, Math.round(Number(i.gr) || 0)),
         kcal: Math.max(0, Math.round(Number(i.kcal) || 0)),
-        p: Math.max(0, Math.round(Number(i.p) || 0)),
-        c: Math.max(0, Math.round(Number(i.c) || 0)),
-        g: Math.max(0, Math.round(Number(i.g) || 0)),
+        p: Math.max(0, Math.round((Number(i.p) || 0) * 10) / 10),
+        c: Math.max(0, Math.round((Number(i.c) || 0) * 10) / 10),
+        g: Math.max(0, Math.round((Number(i.g) || 0) * 10) / 10),
       })) : [];
       return {
         tipo: String(m.tipo || fallbackType).slice(0, 30),

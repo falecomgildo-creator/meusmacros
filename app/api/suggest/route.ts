@@ -18,7 +18,7 @@ export async function POST(req: Request) {
       { role: 'user', content: `Alimentos disponíveis: ${available}. Meta: ${Number(kcal)||0} kcal e ${Number(protein)||0} g proteína. ${currentPlan ? `Plano atual: ${JSON.stringify(currentPlan)}.` : ''} ${adjustment ? `Ajuste solicitado: ${String(adjustment).slice(0,160)}.` : ''}` }
     ]});
     const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
-    const items = Array.isArray(parsed.itens) ? parsed.itens.slice(0,30).map((i: Record<string, unknown>) => ({ nome:String(i.nome||'Alimento').slice(0,60), gr:Math.max(0,Math.round(Number(i.gr)||0)), medida:String(i.medida||'').slice(0,40), medida_g:Math.max(0,Math.round(Number(i.medida_g)||0)), kcal:Math.max(0,Math.round(Number(i.kcal)||0)), p:Math.max(0,Math.round(Number(i.p)||0)), c:Math.max(0,Math.round(Number(i.c)||0)), g:Math.max(0,Math.round(Number(i.g)||0)) })).filter((i: {gr:number})=>i.gr>0) : [];
+    const items = Array.isArray(parsed.itens) ? parsed.itens.slice(0,30).map((i: Record<string, unknown>) => ({ nome:String(i.nome||'Alimento').slice(0,60), gr:Math.max(0,Math.round(Number(i.gr)||0)), medida:String(i.medida||'').slice(0,40), medida_g:Math.max(0,Math.round(Number(i.medida_g)||0)), kcal:Math.max(0,Math.round(Number(i.kcal)||0)), p:Math.max(0,Math.round((Number(i.p)||0)*10)/10), c:Math.max(0,Math.round((Number(i.c)||0)*10)/10), g:Math.max(0,Math.round((Number(i.g)||0)*10)/10) })).filter((i: {gr:number})=>i.gr>0) : [];
     if (!items.length) throw new Error('Nenhum item válido.');
     return NextResponse.json({ itens: items });
   } catch (e) { console.error(e); return NextResponse.json({ error: 'Não foi possível sugerir a refeição. Tente novamente.' }, { status: 500 }); }
