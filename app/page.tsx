@@ -526,7 +526,7 @@ export default function Home() {
       const dayMeals = dateKey === day ? entries : weekLogs[dateKey] || [];
       const sum = total(dayMeals.flatMap((m) => m.itens));
       const hasData = dayMeals.length > 0 && (sum.kcal > 0 || sum.p > 0);
-      let status: 'ok' | 'partial' | 'over' | 'empty' = 'empty';
+      let status: 'ok' | 'partial' | 'over' | 'none' = 'none';
       if (hasData) {
         if (sum.kcal <= profile.kcal_goal && sum.p >= profile.protein_goal) {
           status = 'ok';
@@ -1798,6 +1798,7 @@ export default function Home() {
                 <div className="favToggleRow">
                   <button
                     type="button"
+                    aria-pressed={pm.saveFavorite}
                     className={`favToggleBtn ${pm.saveFavorite ? 'active' : ''}`}
                     onClick={() =>
                       setPendingMeals((prev) =>

@@ -671,11 +671,13 @@ select:focus {
 .weekCheck {
   width: 24px;
   height: 24px;
+  padding: 0;
   border-radius: 99px;
   display: grid;
   place-items: center;
   font-size: 12px;
   font-weight: 800;
+  line-height: 1;
 }
 
 .weekCheck.ok {
@@ -693,7 +695,7 @@ select:focus {
   color: var(--warn);
 }
 
-.weekCheck.empty {
+.weekCheck.none {
   border: 1px dashed var(--bd);
   color: var(--mu);
 }
