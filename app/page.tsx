@@ -18,6 +18,11 @@ import {
   Utensils,
   Loader2,
   RefreshCw,
+  Camera,
+  Mic,
+  Square,
+  Star,
+  Repeat,
 } from 'lucide-react';
 
 type Item = {
@@ -53,6 +58,22 @@ type DraftMeal = Omit<Meal, 'itens'> & {
   itens: DraftItem[];
 };
 
+type PendingMeal = {
+  id: number;
+  txt: string;
+  tipo: string;
+  itens: DraftItem[];
+  saveFavorite: boolean;
+  favoriteName: string;
+};
+
+type FavoriteMeal = {
+  id: number;
+  nome: string;
+  tipo: string;
+  itens: Item[];
+};
+
 type PlanItem = {
   nome: string;
   gr: number;
@@ -77,10 +98,17 @@ type Profile = {
 };
 
 const mealTypes = ['Café da manhã', 'Almoço', 'Lanche', 'Jantar', 'Outras'];
+const FAVORITES_DATE = '1900-01-01';
 
-const today = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const toDateKey = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+const today = () => toDateKey(new Date());
+
+const shiftDateKey = (dateKey: string, offsetDays: number) => {
+  const d = new Date(`${dateKey}T12:00:00`);
+  d.setDate(d.getDate() + offsetDays);
+  return toDateKey(d);
 };
 
 const defaultMealTypeForNow = () => {
@@ -114,6 +142,12 @@ const fmtDate = (s: string) =>
     month: 'long',
     year: 'numeric',
   });
+
+const shortWeekday = (s: string) =>
+  new Date(`${s}T12:00:00`)
+    .toLocaleDateString('pt-BR', { weekday: 'short' })
+    .replace('.', '')
+    .slice(0, 3);
 
 const inferGrams = (it: Item): number => {
   if (it.gr && it.gr > 0) return n(it.gr);
@@ -156,8 +190,53 @@ const stripDraftItem = (it: DraftItem): Item => ({
   g: r1(it.g),
 });
 
+const scaleDraftItemByGrams = (it: DraftItem, raw: string): DraftItem => {
+  const nextGr = raw === '' ? 0 : n(raw);
+  const bGr = it.baseGr > 0 ? it.baseGr : 100;
+  const f = nextGr / bGr;
+  return {
+    ...it,
+    gr: nextGr,
+    grText: raw === '' ? '' : String(nextGr),
+    qtd: `${nextGr} g`,
+    kcal: n(it.baseKcal * f),
+    p: r1(it.baseP * f),
+    c: r1(it.baseC * f),
+    g: r1(it.baseG * f),
+  };
+};
+
 const getErrorMessage = (e: unknown, fallback: string) =>
   e instanceof Error && e.message ? e.message : fallback;
+
+async function compressImageToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Não foi possível ler a imagem.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Formato de imagem não suportado.'));
+      img.onload = () => {
+        const maxDim = 1024;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Erro ao preparar a imagem.'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 export default function Home() {
   const [authReady, setAuthReady] = useState(false);
@@ -182,12 +261,30 @@ export default function Home() {
   const [goalKcalInput, setGoalKcalInput] = useState('1700');
   const [goalProteinInput, setGoalProteinInput] = useState('180');
 
+  // Input: text, photo, voice
   const [description, setDescription] = useState('');
   const [mealType, setMealType] = useState(defaultMealTypeForNow);
+  const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [transcribing, setTranscribing] = useState(false);
   const [message, setMessage] = useState('');
   const [messageKind, setMessageKind] = useState<'info' | 'ok' | 'err'>('info');
   const [estimating, setEstimating] = useState(false);
 
+  // Review before saving (unified for text/photo/voice/favorites/repeat)
+  const [pendingMeals, setPendingMeals] = useState<PendingMeal[]>([]);
+
+  // Favorites & Yesterday's meals
+  const [favorites, setFavorites] = useState<FavoriteMeal[]>([]);
+  const [favoritesOpen, setFavoritesOpen] = useState(false);
+  const [confirmFavDeleteId, setConfirmFavDeleteId] = useState<number | null>(null);
+
+  // Weekly Summary (last 7 days)
+  const [weeklyOpen, setWeeklyOpen] = useState(false);
+  const [weekLogs, setWeekLogs] = useState<Record<string, Meal[]>>({});
+
+  // Diary inline editing
   const [editing, setEditing] = useState<number | null>(null);
   const [draft, setDraft] = useState<DraftMeal | null>(null);
   const [recalculating, setRecalculating] = useState(false);
@@ -195,6 +292,7 @@ export default function Home() {
   const [editErr, setEditErr] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
+  // Meal Suggestion
   const [available, setAvailable] = useState('');
   const [targetKcal, setTargetKcal] = useState('');
   const [targetProtein, setTargetProtein] = useState('');
@@ -214,6 +312,21 @@ export default function Home() {
   const loadSeqRef = useRef(0);
   const msgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const delTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const favDelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const reviewSectionRef = useRef<HTMLElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const last7Keys = useMemo(() => {
+    const end = today();
+    return Array.from({ length: 7 }, (_, i) => shiftDateKey(end, i - 6));
+  }, []);
+
+  const yesterdayKey = useMemo(() => shiftDateKey(today(), -1), []);
+  const yesterdayMeals = useMemo(() => weekLogs[yesterdayKey] || [], [weekLogs, yesterdayKey]);
 
   const flashMessage = useCallback((text: string, kind: 'info' | 'ok' | 'err' = 'info') => {
     setMessage(text);
@@ -224,7 +337,7 @@ export default function Home() {
     }
   }, []);
 
-  // Theme initialization and sync with <html> element
+  // Theme initialization
   useEffect(() => {
     try {
       const saved = localStorage.getItem('meusmacros_theme');
@@ -235,6 +348,17 @@ export default function Home() {
     } catch {
       // Ignore storage errors
     }
+  }, []);
+
+  // Cleanup timers and audio tracks on unmount
+  useEffect(() => {
+    return () => {
+      if (msgTimerRef.current) clearTimeout(msgTimerRef.current);
+      if (delTimerRef.current) clearTimeout(delTimerRef.current);
+      if (favDelTimerRef.current) clearTimeout(favDelTimerRef.current);
+      if (recTimerRef.current) clearInterval(recTimerRef.current);
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
   }, []);
 
   const toggleDark = () => {
@@ -267,6 +391,9 @@ export default function Home() {
       if (event === 'SIGNED_OUT') {
         dayCacheRef.current = {};
         setEntries([]);
+        setWeekLogs({});
+        setFavorites([]);
+        setPendingMeals([]);
         setEditing(null);
         setDraft(null);
       }
@@ -303,7 +430,10 @@ export default function Home() {
     const fetched = (data?.entries as Meal[]) || [];
     dayCacheRef.current[day] = fetched;
     setEntries(fetched);
-  }, [session, day, flashMessage]);
+    if (last7Keys.includes(day)) {
+      setWeekLogs((prev) => ({ ...prev, [day]: fetched }));
+    }
+  }, [session, day, flashMessage, last7Keys]);
 
   const loadProfile = useCallback(async () => {
     if (!supabase || !session?.user) return;
@@ -334,16 +464,47 @@ export default function Home() {
     }
   }, [session]);
 
-  useEffect(() => {
-    return () => {
-      if (msgTimerRef.current) clearTimeout(msgTimerRef.current);
-      if (delTimerRef.current) clearTimeout(delTimerRef.current);
-    };
-  }, []);
+  const loadFavorites = useCallback(async () => {
+    if (!supabase || !session?.user) return;
+    const { data } = await supabase
+      .from('daily_logs')
+      .select('entries')
+      .eq('user_id', session.user.id)
+      .eq('log_date', FAVORITES_DATE)
+      .maybeSingle();
+    if (Array.isArray(data?.entries)) {
+      setFavorites(data.entries as FavoriteMeal[]);
+    }
+  }, [session]);
+
+  const loadWeek = useCallback(async () => {
+    if (!supabase || !session?.user) return;
+    const start = last7Keys[0];
+    const end = last7Keys[last7Keys.length - 1];
+    const { data } = await supabase
+      .from('daily_logs')
+      .select('log_date,entries')
+      .eq('user_id', session.user.id)
+      .gte('log_date', start)
+      .lte('log_date', end);
+    if (!data) return;
+    const map: Record<string, Meal[]> = {};
+    for (const row of data) {
+      const key = String(row.log_date);
+      const list = Array.isArray(row.entries) ? (row.entries as Meal[]) : [];
+      map[key] = list;
+      dayCacheRef.current[key] = list;
+    }
+    setWeekLogs(map);
+  }, [session, last7Keys]);
 
   useEffect(() => {
-    if (session) loadProfile();
-  }, [session, loadProfile]);
+    if (session) {
+      loadProfile();
+      loadFavorites();
+      loadWeek();
+    }
+  }, [session, loadProfile, loadFavorites, loadWeek]);
 
   useEffect(() => {
     if (session) loadDay();
@@ -359,7 +520,43 @@ export default function Home() {
   );
   const planTotals = useMemo(() => total(plan), [plan]);
 
-  // Keep suggestion targets synced with remaining daily macros unless user edited them
+  // Weekly computed metrics
+  const weeklySummary = useMemo(() => {
+    const days = last7Keys.map((dateKey) => {
+      const dayMeals = dateKey === day ? entries : weekLogs[dateKey] || [];
+      const sum = total(dayMeals.flatMap((m) => m.itens));
+      const hasData = dayMeals.length > 0 && (sum.kcal > 0 || sum.p > 0);
+      let status: 'ok' | 'partial' | 'over' | 'empty' = 'empty';
+      if (hasData) {
+        if (sum.kcal <= profile.kcal_goal && sum.p >= profile.protein_goal) {
+          status = 'ok';
+        } else if (sum.kcal > profile.kcal_goal * 1.05) {
+          status = 'over';
+        } else {
+          status = 'partial';
+        }
+      }
+      return {
+        dateKey,
+        weekday: shortWeekday(dateKey),
+        dayNum: dateKey.slice(8, 10),
+        kcal: sum.kcal,
+        p: sum.p,
+        hasData,
+        status,
+      };
+    });
+    const loggedDays = days.filter((d) => d.hasData);
+    const hitCount = days.filter((d) => d.status === 'ok').length;
+    const avgKcal = loggedDays.length
+      ? Math.round(loggedDays.reduce((s, d) => s + d.kcal, 0) / loggedDays.length)
+      : 0;
+    const avgProtein = loggedDays.length
+      ? r1(loggedDays.reduce((s, d) => s + d.p, 0) / loggedDays.length)
+      : 0;
+    return { days, hitCount, loggedCount: loggedDays.length, avgKcal, avgProtein };
+  }, [last7Keys, day, entries, weekLogs, profile.kcal_goal, profile.protein_goal]);
+
   useEffect(() => {
     if (!targetTouched) {
       setTargetKcal(remaining.kcal > 0 ? String(remaining.kcal) : '');
@@ -371,6 +568,9 @@ export default function Home() {
     if (!supabase || !session?.user) return;
     setEntries(next);
     dayCacheRef.current[day] = next;
+    if (last7Keys.includes(day)) {
+      setWeekLogs((prev) => ({ ...prev, [day]: next }));
+    }
     const { error } = await supabase
       .from('daily_logs')
       .upsert(
@@ -384,6 +584,25 @@ export default function Home() {
       );
     if (error) {
       flashMessage('Não foi possível sincronizar. Verifique sua conexão.', 'err');
+    }
+  };
+
+  const saveFavoritesList = async (next: FavoriteMeal[]) => {
+    setFavorites(next);
+    if (!supabase || !session?.user) return;
+    const { error } = await supabase
+      .from('daily_logs')
+      .upsert(
+        {
+          user_id: session.user.id,
+          log_date: FAVORITES_DATE,
+          entries: next,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id,log_date' },
+      );
+    if (error) {
+      flashMessage('Não foi possível salvar seus favoritos.', 'err');
     }
   };
 
@@ -470,10 +689,110 @@ export default function Home() {
     return data.session?.access_token || '';
   };
 
+  // Photo selection + compression
+  const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      flashMessage('Preparando foto…', 'info');
+      const dataUrl = await compressImageToDataUrl(file);
+      setPhotoDataUrl(dataUrl);
+      flashMessage('Foto pronta. Toque em Calcular para revisar.', 'ok');
+    } catch (err: unknown) {
+      flashMessage(getErrorMessage(err, 'Não foi possível carregar a foto.'), 'err');
+    }
+  };
+
+  // Voice recording + Whisper transcription
+  const stopVoiceRecording = useCallback(() => {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    setRecording(false);
+  }, []);
+
+  const toggleVoiceRecording = async () => {
+    if (recording) {
+      stopVoiceRecording();
+      return;
+    }
+    if (transcribing || estimating) return;
+    if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      flashMessage('Seu navegador não suporta gravação de voz.', 'err');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+      const chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+        const mime = recorder.mimeType || chosenMime || 'audio/webm';
+        const blob = new Blob(audioChunksRef.current, { type: mime });
+        audioChunksRef.current = [];
+        if (blob.size === 0) return;
+
+        setTranscribing(true);
+        flashMessage('Transcrevendo áudio…', 'info');
+        try {
+          const token = await bearer();
+          const form = new FormData();
+          form.append('audio', blob, mime.includes('mp4') ? 'audio.m4a' : 'audio.webm');
+          const res = await fetch('/api/transcribe', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+            body: form,
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error);
+          setDescription((prev) => (prev.trim() ? `${prev.trim()}\n${data.text}` : data.text));
+          flashMessage('Áudio transcrito! Confira ou toque em Calcular.', 'ok');
+        } catch (err: unknown) {
+          flashMessage(getErrorMessage(err, 'Erro ao transcrever o áudio.'), 'err');
+        } finally {
+          setTranscribing(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecSeconds(0);
+      setRecording(true);
+      flashMessage('Gravando voz… toque em Parar quando terminar.', 'info');
+      recTimerRef.current = setInterval(() => {
+        setRecSeconds((sec) => {
+          if (sec >= 59) {
+            stopVoiceRecording();
+            return 60;
+          }
+          return sec + 1;
+        });
+      }, 1000);
+    } catch {
+      flashMessage('Permissão de microfone negada. Libere o acesso nas configurações.', 'err');
+    }
+  };
+
+  // Estimate -> opens Review before saving!
   const calculate = async () => {
-    if (!description.trim() || !supabase || estimating) return;
+    if ((!description.trim() && !photoDataUrl) || !supabase || estimating) return;
     setEstimating(true);
-    flashMessage('Estimando macros…', 'info');
+    flashMessage(photoDataUrl ? 'Analisando foto e estimando macros…' : 'Estimando macros…', 'info');
     try {
       const token = await bearer();
       const res = await fetch('/api/estimate', {
@@ -482,34 +801,39 @@ export default function Home() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ description, defaultType: mealType }),
+        body: JSON.stringify({
+          description: description.trim(),
+          image: photoDataUrl || undefined,
+          defaultType: mealType,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      const now = new Date();
-      const hora = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
       const list =
         Array.isArray(data.refeicoes) && data.refeicoes.length
           ? data.refeicoes
-          : [{ tipo: mealType, txt: description.trim(), itens: data.itens }];
+          : [{ tipo: mealType, txt: description.trim() || 'Refeição por foto', itens: data.itens }];
       const baseId = Date.now();
-      const newMeals: Meal[] = list.map(
-        (r: { tipo?: string; txt?: string; itens: Item[] }, idx: number) => ({
-          id: baseId + idx,
-          txt: r.txt || description.trim(),
-          hora,
-          tipo: mealTypes.includes(r.tipo || '') ? r.tipo! : mealType,
-          itens: r.itens,
-        }),
+      const reviewList: PendingMeal[] = list.map(
+        (r: { tipo?: string; txt?: string; itens: Item[] }, idx: number) => {
+          const cleanTxt = (r.txt || description.trim() || 'Refeição').slice(0, 300);
+          return {
+            id: baseId + idx,
+            txt: cleanTxt,
+            tipo: mealTypes.includes(r.tipo || '') ? r.tipo! : mealType,
+            itens: r.itens.map(toDraftItem),
+            saveFavorite: false,
+            favoriteName: cleanTxt.slice(0, 60),
+          };
+        },
       );
-      await saveEntries([...entries, ...newMeals]);
+      setPendingMeals(reviewList);
       setDescription('');
-      flashMessage(
-        newMeals.length > 1
-          ? `${newMeals.length} refeições adicionadas ao diário.`
-          : 'Refeição adicionada ao diário.',
-        'ok',
-      );
+      setPhotoDataUrl(null);
+      flashMessage('Revise os gramas abaixo e confirme para salvar.', 'ok');
+      setTimeout(() => {
+        reviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 80);
     } catch (e: unknown) {
       flashMessage(getErrorMessage(e, 'Erro ao calcular.'), 'err');
     } finally {
@@ -517,6 +841,104 @@ export default function Home() {
     }
   };
 
+  // Open a Favorite or Repeat meal directly in the Review panel to adjust grams
+  const openInReview = (source: { nome?: string; txt?: string; tipo: string; itens: Item[] }) => {
+    const label = (source.nome || source.txt || 'Refeição').slice(0, 300);
+    setPendingMeals([
+      {
+        id: Date.now(),
+        txt: label,
+        tipo: mealTypes.includes(source.tipo) ? source.tipo : mealType,
+        itens: source.itens.map(toDraftItem),
+        saveFavorite: false,
+        favoriteName: label.slice(0, 60),
+      },
+    ]);
+    setFavoritesOpen(false);
+    flashMessage('Ajuste as gramaturas abaixo e confirme para adicionar.', 'ok');
+    setTimeout(() => {
+      reviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  };
+
+  const confirmPendingMeals = async () => {
+    const valid = pendingMeals.filter((m) => m.itens.length > 0);
+    if (!valid.length) return;
+    const now = new Date();
+    const hora = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const baseId = Date.now();
+
+    const newMeals: Meal[] = valid.map((m, idx) => ({
+      id: baseId + idx,
+      txt: m.txt.trim() || 'Refeição',
+      hora,
+      tipo: mealTypes.includes(m.tipo) ? m.tipo : 'Outras',
+      itens: m.itens.map(stripDraftItem),
+    }));
+
+    const toFavorite = valid.filter((m) => m.saveFavorite);
+    if (toFavorite.length) {
+      const addedFavs: FavoriteMeal[] = toFavorite.map((m, idx) => ({
+        id: baseId + 1000 + idx,
+        nome: (m.favoriteName || m.txt || 'Favorita').trim().slice(0, 60),
+        tipo: m.tipo,
+        itens: m.itens.map(stripDraftItem),
+      }));
+      const newNames = new Set(addedFavs.map((f) => f.nome.toLowerCase()));
+      const kept = favorites.filter((f) => !newNames.has(f.nome.toLowerCase()));
+      await saveFavoritesList([...addedFavs, ...kept].slice(0, 40));
+    }
+
+    await saveEntries([...entries, ...newMeals]);
+    setPendingMeals([]);
+    flashMessage(
+      newMeals.length > 1
+        ? `${newMeals.length} refeições salvas no diário.`
+        : 'Refeição salva no diário.',
+      'ok',
+    );
+  };
+
+  const toggleFavoriteFromMeal = async (m: Meal) => {
+    const existing = favorites.find(
+      (f) => f.nome.toLowerCase() === m.txt.trim().slice(0, 60).toLowerCase(),
+    );
+    if (existing) {
+      await saveFavoritesList(favorites.filter((f) => f.id !== existing.id));
+      flashMessage('Removida dos favoritos.', 'ok');
+      return;
+    }
+    const newFav: FavoriteMeal = {
+      id: Date.now(),
+      nome: m.txt.trim().slice(0, 60) || m.tipo || 'Refeição favorita',
+      tipo: mealTypes.includes(m.tipo) ? m.tipo : 'Outras',
+      itens: m.itens.map((it) => ({
+        nome: it.nome,
+        qtd: it.qtd || `${inferGrams(it)} g`,
+        gr: inferGrams(it),
+        kcal: n(it.kcal),
+        p: r1(it.p),
+        c: r1(it.c),
+        g: r1(it.g),
+      })),
+    };
+    await saveFavoritesList([newFav, ...favorites].slice(0, 40));
+    flashMessage('Refeição salva nos favoritos!', 'ok');
+  };
+
+  const requestDeleteFavorite = (favId: number) => {
+    if (confirmFavDeleteId === favId) {
+      if (favDelTimerRef.current) clearTimeout(favDelTimerRef.current);
+      setConfirmFavDeleteId(null);
+      saveFavoritesList(favorites.filter((f) => f.id !== favId));
+      return;
+    }
+    setConfirmFavDeleteId(favId);
+    if (favDelTimerRef.current) clearTimeout(favDelTimerRef.current);
+    favDelTimerRef.current = setTimeout(() => setConfirmFavDeleteId(null), 3500);
+  };
+
+  // Diary meal editor
   const startEdit = (m: Meal) => {
     setConfirmDeleteId(null);
     setEditMsg('');
@@ -543,28 +965,16 @@ export default function Home() {
   };
 
   const updateDraftGrams = (index: number, raw: string) => {
-    setDraft((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        itens: prev.itens.map((it, i) => {
-          if (i !== index) return it;
-          const nextGr = raw === '' ? 0 : n(raw);
-          const bGr = it.baseGr > 0 ? it.baseGr : 100;
-          const f = nextGr / bGr;
-          return {
-            ...it,
-            gr: nextGr,
-            grText: raw === '' ? '' : String(nextGr),
-            qtd: `${nextGr} g`,
-            kcal: n(it.baseKcal * f),
-            p: r1(it.baseP * f),
-            c: r1(it.baseC * f),
-            g: r1(it.baseG * f),
-          };
-        }),
-      };
-    });
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            itens: prev.itens.map((it, i) =>
+              i === index ? scaleDraftItemByGrams(it, raw) : it,
+            ),
+          }
+        : prev,
+    );
   };
 
   const updateManualMacro = (index: number, field: 'kcal' | 'p' | 'c' | 'g', raw: string) => {
@@ -767,10 +1177,8 @@ export default function Home() {
   };
 
   const changeDay = (offset: number) => {
-    const d = new Date(`${day}T12:00:00`);
-    d.setDate(d.getDate() + offset);
-    const next = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    if (next <= today()) setDay(next);
+    const next = shiftDateKey(day, offset);
+    if (next <= today() && next >= '2020-01-01') setDay(next);
   };
 
   if (!authReady) {
@@ -970,11 +1378,14 @@ export default function Home() {
             <input
               className="dateHiddenInput"
               type="date"
+              min="2020-01-01"
               max={today()}
               value={day}
               aria-label="Selecionar data"
               onChange={(e) => {
-                if (e.target.value && e.target.value <= today()) setDay(e.target.value);
+                if (e.target.value && e.target.value <= today() && e.target.value >= '2020-01-01') {
+                  setDay(e.target.value);
+                }
               }}
             />
           </div>
@@ -994,6 +1405,7 @@ export default function Home() {
         </button>
       </section>
 
+      {/* Goals: ONLY Calorias & Proteína */}
       <section className="card goals">
         <div className="sectionHead">
           <div>
@@ -1055,6 +1467,68 @@ export default function Home() {
         <Goal label="Proteína" kind="protein" value={totals.p} goal={profile.protein_goal} unit="g" />
       </section>
 
+      {/* Collapsible Weekly Summary (7 days) */}
+      <section className="card">
+        <button
+          type="button"
+          className="accordionHead"
+          onClick={() => setWeeklyOpen(!weeklyOpen)}
+        >
+          <span>
+            <span className="eyebrow">ÚLTIMOS 7 DIAS</span>
+            <strong>Resumo semanal</strong>
+          </span>
+          <span className="accordionRight">
+            <span className="badgePill">{weeklySummary.hitCount}/7 ✓</span>
+            <span>{weeklyOpen ? '−' : '+'}</span>
+          </span>
+        </button>
+        {weeklyOpen && (
+          <>
+            <div className="weekStats">
+              <div className="weekStat">
+                <span>Média diária (kcal)</span>
+                <strong>{weeklySummary.loggedCount ? `${weeklySummary.avgKcal} kcal` : '—'}</strong>
+              </div>
+              <div className="weekStat">
+                <span>Média diária (proteína)</span>
+                <strong>
+                  {weeklySummary.loggedCount ? `${f1(weeklySummary.avgProtein)} g` : '—'}
+                </strong>
+              </div>
+            </div>
+            <div className="weekGrid">
+              {weeklySummary.days.map((d) => (
+                <button
+                  key={d.dateKey}
+                  type="button"
+                  className={`weekDay ${d.dateKey === day ? 'active' : ''}`}
+                  onClick={() => setDay(d.dateKey)}
+                  title={`${fmtDate(d.dateKey)}: ${d.kcal} kcal · ${f1(d.p)}g P`}
+                >
+                  <span>{d.weekday}</span>
+                  <b>{d.dayNum}</b>
+                  <span className={`weekCheck ${d.status}`}>
+                    {d.status === 'ok'
+                      ? '✓'
+                      : d.status === 'over'
+                        ? '!'
+                        : d.status === 'partial'
+                          ? '•'
+                          : '–'}
+                  </span>
+                  <small>{d.hasData ? `${d.kcal}` : '—'}</small>
+                </button>
+              ))}
+            </div>
+            <p className="weekLegend">
+              ✓ Dentro das calorias e proteína batida · toque em um dia para abrir
+            </p>
+          </>
+        )}
+      </section>
+
+      {/* Log Meal: Text + Photo + Voice */}
       <section className="card addCard">
         <div className="eyebrow">REGISTRAR REFEIÇÃO</div>
         <h2>O que você comeu?</h2>
@@ -1064,8 +1538,63 @@ export default function Home() {
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) calculate();
           }}
-          placeholder="Ex.: 2 ovos mexidos, 1 pão francês com manteiga (ou digite várias refeições em linhas separadas)"
+          placeholder="Ex.: 2 ovos mexidos, 1 pão francês com manteiga (ou várias refeições em linhas separadas)"
         />
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          style={{ display: 'none' }}
+          onChange={handlePhotoChange}
+        />
+        <div className="captureBar">
+          <button
+            type="button"
+            className="captureBtn"
+            disabled={estimating || recording || transcribing}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Camera size={16} />
+            {photoDataUrl ? 'Trocar foto' : 'Foto do prato'}
+          </button>
+          <button
+            type="button"
+            className={`captureBtn ${recording ? 'recording' : ''}`}
+            disabled={estimating || transcribing}
+            onClick={toggleVoiceRecording}
+          >
+            {transcribing ? (
+              <Loader2 size={16} className="spin" />
+            ) : recording ? (
+              <Square size={15} />
+            ) : (
+              <Mic size={16} />
+            )}
+            {transcribing
+              ? 'Transcrevendo…'
+              : recording
+                ? `Parar (0:${String(recSeconds).padStart(2, '0')})`
+                : 'Falar refeição'}
+          </button>
+        </div>
+        {photoDataUrl && (
+          <div className="photoPreview">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={photoDataUrl} alt="Prévia da refeição" />
+            <div>
+              <strong>Foto anexada</strong>
+              <small>Você pode adicionar observações acima ou calcular direto</small>
+            </div>
+            <button
+              type="button"
+              className="iconBtn small dangerIcon"
+              aria-label="Remover foto"
+              onClick={() => setPhotoDataUrl(null)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
         <div className="formRow">
           <select value={mealType} onChange={(e) => setMealType(e.target.value)}>
             {mealTypes.map((t) => (
@@ -1075,10 +1604,10 @@ export default function Home() {
           <button
             className="primary"
             onClick={calculate}
-            disabled={estimating || !description.trim()}
+            disabled={estimating || recording || transcribing || (!description.trim() && !photoDataUrl)}
           >
             {estimating ? <Loader2 size={16} className="spin" /> : <Sparkles size={16} />}
-            {estimating ? 'Estimando…' : 'Calcular e adicionar'}
+            {estimating ? 'Analisando…' : 'Calcular e revisar'}
           </button>
         </div>
         {message && (
@@ -1088,6 +1617,335 @@ export default function Home() {
         )}
       </section>
 
+      {/* Review Before Saving Panel */}
+      {pendingMeals.length > 0 && (
+        <section className="card reviewCard" ref={reviewSectionRef}>
+          <div className="sectionHead">
+            <div>
+              <div className="eyebrow">REVISÃO ANTES DE SALVAR</div>
+              <h2>Ajuste as gramaturas e confirme</h2>
+            </div>
+            <button
+              type="button"
+              className="textBtn"
+              onClick={() => setPendingMeals([])}
+            >
+              Descartar
+            </button>
+          </div>
+
+          {pendingMeals.map((pm, mIdx) => {
+            const pmTot = total(pm.itens);
+            return (
+              <div className="reviewMeal" key={pm.id}>
+                <div className="formRow" style={{ marginTop: 0 }}>
+                  <input
+                    value={pm.txt}
+                    onChange={(e) =>
+                      setPendingMeals((prev) =>
+                        prev.map((x, idx) =>
+                          idx === mIdx ? { ...x, txt: e.target.value } : x,
+                        ),
+                      )
+                    }
+                    placeholder="Descrição da refeição"
+                  />
+                  <select
+                    value={pm.tipo}
+                    onChange={(e) =>
+                      setPendingMeals((prev) =>
+                        prev.map((x, idx) =>
+                          idx === mIdx ? { ...x, tipo: e.target.value } : x,
+                        ),
+                      )
+                    }
+                  >
+                    {mealTypes.map((t) => (
+                      <option key={t}>{t}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {pm.itens.map((it, i) => (
+                  <div className="editItem" key={i}>
+                    <div className="editItemTop">
+                      <input
+                        value={it.nome}
+                        onChange={(e) =>
+                          setPendingMeals((prev) =>
+                            prev.map((x, idx) =>
+                              idx === mIdx
+                                ? {
+                                    ...x,
+                                    itens: x.itens.map((item, j) =>
+                                      j === i ? { ...item, nome: e.target.value } : item,
+                                    ),
+                                  }
+                                : x,
+                            ),
+                          )
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="dangerIcon"
+                        aria-label="Remover alimento"
+                        onClick={() =>
+                          setPendingMeals((prev) =>
+                            prev
+                              .map((x, idx) =>
+                                idx === mIdx
+                                  ? { ...x, itens: x.itens.filter((_, j) => j !== i) }
+                                  : x,
+                              )
+                              .filter((x) => x.itens.length > 0),
+                          )
+                        }
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                    <div className="gramControl">
+                      <button
+                        type="button"
+                        aria-label="Menos 10 g"
+                        onClick={() =>
+                          setPendingMeals((prev) =>
+                            prev.map((x, idx) =>
+                              idx === mIdx
+                                ? {
+                                    ...x,
+                                    itens: x.itens.map((item, j) =>
+                                      j === i
+                                        ? scaleDraftItemByGrams(
+                                            item,
+                                            String(Math.max(0, item.gr - 10)),
+                                          )
+                                        : item,
+                                    ),
+                                  }
+                                : x,
+                            ),
+                          )
+                        }
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        min="0"
+                        inputMode="numeric"
+                        value={it.grText}
+                        onChange={(e) =>
+                          setPendingMeals((prev) =>
+                            prev.map((x, idx) =>
+                              idx === mIdx
+                                ? {
+                                    ...x,
+                                    itens: x.itens.map((item, j) =>
+                                      j === i ? scaleDraftItemByGrams(item, e.target.value) : item,
+                                    ),
+                                  }
+                                : x,
+                            ),
+                          )
+                        }
+                      />
+                      <span>g</span>
+                      <button
+                        type="button"
+                        aria-label="Mais 10 g"
+                        onClick={() =>
+                          setPendingMeals((prev) =>
+                            prev.map((x, idx) =>
+                              idx === mIdx
+                                ? {
+                                    ...x,
+                                    itens: x.itens.map((item, j) =>
+                                      j === i
+                                        ? scaleDraftItemByGrams(item, String(item.gr + 10))
+                                        : item,
+                                    ),
+                                  }
+                                : x,
+                            ),
+                          )
+                        }
+                      >
+                        +
+                      </button>
+                    </div>
+                    <div className="macroInputs">
+                      {(['kcal', 'p', 'c', 'g'] as const).map((f) => (
+                        <label key={f}>
+                          {f.toUpperCase()}
+                          <input
+                            type="text"
+                            value={f === 'kcal' ? it.kcal : f1(it[f])}
+                            readOnly
+                            disabled
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+
+                <div className="planTotal" style={{ marginTop: 2 }}>
+                  Total: {pmTot.kcal} kcal · P {f1(pmTot.p)}g · C {f1(pmTot.c)}g · G {f1(pmTot.g)}g
+                </div>
+
+                <div className="favToggleRow">
+                  <button
+                    type="button"
+                    className={`favToggleBtn ${pm.saveFavorite ? 'active' : ''}`}
+                    onClick={() =>
+                      setPendingMeals((prev) =>
+                        prev.map((x, idx) =>
+                          idx === mIdx ? { ...x, saveFavorite: !x.saveFavorite } : x,
+                        ),
+                      )
+                    }
+                  >
+                    <Star size={14} fill={pm.saveFavorite ? 'currentColor' : 'none'} />
+                    {pm.saveFavorite ? 'Será salva nos favoritos' : 'Salvar nos favoritos'}
+                  </button>
+                  {pm.saveFavorite && (
+                    <input
+                      className="favNameInput"
+                      placeholder="Nome do favorito (ex.: Café padrão)"
+                      maxLength={60}
+                      value={pm.favoriteName}
+                      onChange={(e) =>
+                        setPendingMeals((prev) =>
+                          prev.map((x, idx) =>
+                            idx === mIdx ? { ...x, favoriteName: e.target.value } : x,
+                          ),
+                        )
+                      }
+                    />
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="formRow" style={{ marginTop: 14 }}>
+            <button type="button" className="primary" onClick={confirmPendingMeals}>
+              <Check size={16} />
+              {pendingMeals.length > 1
+                ? `Salvar ${pendingMeals.length} refeições`
+                : 'Confirmar e salvar no diário'}
+            </button>
+            <button type="button" className="secondary" onClick={() => setPendingMeals([])}>
+              Cancelar
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Collapsible Favorites & Repeat Card */}
+      <section className="card">
+        <button
+          type="button"
+          className="accordionHead"
+          onClick={() => setFavoritesOpen(!favoritesOpen)}
+        >
+          <span>
+            <span className="eyebrow">ATALHOS RÁPIDOS</span>
+            <strong>Favoritos e repetir refeição</strong>
+          </span>
+          <span className="accordionRight">
+            {favorites.length > 0 && <span className="badgePill">{favorites.length} ★</span>}
+            <span>{favoritesOpen ? '−' : '+'}</span>
+          </span>
+        </button>
+        {favoritesOpen && (
+          <>
+            <p className="muted">
+              Escolha uma refeição salva ou de ontem — você só ajusta os gramas e confirma, sem gastar IA.
+            </p>
+            <div className="favGroupTitle">Refeições favoritas</div>
+            {favorites.length === 0 ? (
+              <p className="muted">
+                Nenhuma favorita ainda. Toque na estrela ★ de qualquer refeição do diário ou marque &ldquo;Salvar nos favoritos&rdquo; na revisão.
+              </p>
+            ) : (
+              favorites.map((fav) => {
+                const t = total(fav.itens);
+                return (
+                  <div className="favRow" key={fav.id}>
+                    <div className="favInfo">
+                      <strong>{fav.nome}</strong>
+                      <small>
+                        {fav.tipo} · {t.kcal} kcal · P {f1(t.p)}g · {fav.itens.length}{' '}
+                        {fav.itens.length === 1 ? 'item' : 'itens'}
+                      </small>
+                    </div>
+                    <div className="favActions">
+                      <button
+                        type="button"
+                        className="usePill"
+                        onClick={() => openInReview(fav)}
+                      >
+                        Usar
+                      </button>
+                      {confirmFavDeleteId === fav.id ? (
+                        <button
+                          type="button"
+                          className="confirmBtn"
+                          onClick={() => requestDeleteFavorite(fav.id)}
+                        >
+                          Remover?
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="iconBtn small dangerIcon"
+                          aria-label="Remover favorita"
+                          onClick={() => requestDeleteFavorite(fav.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+
+            {yesterdayMeals.length > 0 && (
+              <>
+                <div className="favGroupTitle">Repetir de ontem</div>
+                {yesterdayMeals.map((ym) => {
+                  const t = total(ym.itens);
+                  return (
+                    <div className="favRow" key={ym.id}>
+                      <div className="favInfo">
+                        <strong>{ym.txt}</strong>
+                        <small>
+                          {ym.tipo} · {t.kcal} kcal · P {f1(t.p)}g
+                        </small>
+                      </div>
+                      <div className="favActions">
+                        <button
+                          type="button"
+                          className="usePill"
+                          onClick={() => openInReview(ym)}
+                        >
+                          Repetir
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Meal Suggestion */}
       <section className="card suggestion">
         <button
           type="button"
@@ -1098,7 +1956,9 @@ export default function Home() {
             <span className="eyebrow">PLANEJAMENTO</span>
             <strong>Sugestão de refeição</strong>
           </span>
-          <span>{suggestionOpen ? '−' : '+'}</span>
+          <span className="accordionRight">
+            <span>{suggestionOpen ? '−' : '+'}</span>
+          </span>
         </button>
         {suggestionOpen && (
           <>
@@ -1289,11 +2149,14 @@ export default function Home() {
           <div className="empty">
             <Utensils size={24} />
             <p>Nada registrado neste dia.</p>
-            <small>Use o campo acima para adicionar sua primeira refeição.</small>
+            <small>Use o campo acima, foto, voz ou favoritos para registrar.</small>
           </div>
         ) : (
           entries.map((m) => {
             const mealTot = total(m.itens);
+            const isStarred = favorites.some(
+              (f) => f.nome.toLowerCase() === m.txt.trim().slice(0, 60).toLowerCase(),
+            );
             return (
               <article className="meal" key={m.id}>
                 {editing === m.id && draft ? (
@@ -1455,6 +2318,24 @@ export default function Home() {
                         <strong>{m.hora}</strong>
                       </div>
                       <div className="mealButtons">
+                        <button
+                          type="button"
+                          className="iconBtn small"
+                          onClick={() => openInReview(m)}
+                          aria-label="Repetir refeição"
+                          title="Repetir refeição (ajustar gramas)"
+                        >
+                          <Repeat size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`iconBtn small ${isStarred ? 'starred' : ''}`}
+                          onClick={() => toggleFavoriteFromMeal(m)}
+                          aria-label={isStarred ? 'Remover dos favoritos' : 'Salvar nos favoritos'}
+                          title={isStarred ? 'Remover dos favoritos' : 'Salvar nos favoritos'}
+                        >
+                          <Star size={15} fill={isStarred ? 'currentColor' : 'none'} />
+                        </button>
                         <button
                           type="button"
                           className="iconBtn small"
