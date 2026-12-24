@@ -209,6 +209,46 @@ const scaleDraftItemByGrams = (it: DraftItem, raw: string): DraftItem => {
 const getErrorMessage = (e: unknown, fallback: string) =>
   e instanceof Error && e.message ? e.message : fallback;
 
+type UserSnapshot = {
+  profile: Profile;
+  favorites: FavoriteMeal[];
+  weekLogs: Record<string, Meal[]>;
+};
+
+const snapshotKey = (uid: string) => `meusmacros_snap_v1_${uid}`;
+
+const readSnapshot = (uid: string): UserSnapshot | null => {
+  try {
+    const raw = localStorage.getItem(snapshotKey(uid));
+    if (!raw) return null;
+    return JSON.parse(raw) as UserSnapshot;
+  } catch {
+    return null;
+  }
+};
+
+const writeSnapshot = (uid: string, patch: Partial<UserSnapshot>) => {
+  try {
+    const current = readSnapshot(uid) || {
+      profile: { kcal_goal: 1700, protein_goal: 180, available_foods: '' },
+      favorites: [],
+      weekLogs: {},
+    };
+    localStorage.setItem(snapshotKey(uid), JSON.stringify({ ...current, ...patch }));
+  } catch {
+    // Ignore storage errors
+  }
+};
+
+const clearSnapshot = (uid: string | null) => {
+  if (!uid) return;
+  try {
+    localStorage.removeItem(snapshotKey(uid));
+  } catch {
+    // Ignore storage errors
+  }
+};
+
 async function compressImageToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -309,6 +349,10 @@ export default function Home() {
   const [suggestionOpen, setSuggestionOpen] = useState(false);
 
   const dayCacheRef = useRef<Record<string, Meal[]>>({});
+  const fetchedDaysRef = useRef<Set<string>>(new Set());
+  const lastUserIdRef = useRef<string | null>(null);
+  const dayRef = useRef(day);
+  dayRef.current = day;
   const loadSeqRef = useRef(0);
   const msgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const delTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -374,22 +418,35 @@ export default function Home() {
     });
   };
 
-  // Auth listener
+  // Register PWA Service Worker for instant repeat loads
+  useEffect(() => {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  }, []);
+
+  // Auth listener (deduplicated to avoid duplicate initial queries)
   useEffect(() => {
     if (!supabase) {
       setAuthReady(true);
       return;
     }
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      setAuthReady(true);
-    });
+    let resolved = false;
     const { data } = supabase.auth.onAuthStateChange((event, s) => {
-      setSession(s);
+      resolved = true;
+      const nextUid = s?.user?.id ?? null;
+      if (nextUid) lastUserIdRef.current = nextUid;
+      setSession((prev) => {
+        if (prev?.user?.id === nextUid && prev?.access_token === s?.access_token) return prev;
+        return s;
+      });
       setAuthReady(true);
       if (event === 'PASSWORD_RECOVERY') setRecoveryMode(true);
       if (event === 'SIGNED_OUT') {
+        clearSnapshot(lastUserIdRef.current);
+        lastUserIdRef.current = null;
         dayCacheRef.current = {};
+        fetchedDaysRef.current.clear();
         setEntries([]);
         setWeekLogs({});
         setFavorites([]);
@@ -398,117 +455,171 @@ export default function Home() {
         setDraft(null);
       }
     });
+    supabase.auth.getSession().then(({ data: sessionData }) => {
+      if (resolved) return;
+      const nextUid = sessionData.session?.user?.id ?? null;
+      if (nextUid) lastUserIdRef.current = nextUid;
+      setSession(sessionData.session);
+      setAuthReady(true);
+    });
     return () => data.subscription.unsubscribe();
   }, []);
 
-  const loadDay = useCallback(async () => {
-    if (!supabase || !session?.user) return;
-    const seq = ++loadSeqRef.current;
-    const cached = dayCacheRef.current[day];
-    if (cached) {
-      setEntries(cached);
-    } else {
-      setDayLoading(true);
+  const userId = session?.user?.id ?? null;
+
+  // Fast bootstrap: instant local snapshot + 2 parallel Supabase queries (profiles + favorites & last 7 days)
+  useEffect(() => {
+    if (!supabase || !userId) return;
+    let cancelled = false;
+
+    const snap = readSnapshot(userId);
+    if (snap) {
+      if (snap.profile) {
+        setProfile(snap.profile);
+        setGoalKcalInput(String(snap.profile.kcal_goal || 1700));
+        setGoalProteinInput(String(snap.profile.protein_goal || 180));
+        setAvailable(snap.profile.available_foods || '');
+      }
+      if (Array.isArray(snap.favorites)) {
+        setFavorites(snap.favorites);
+      }
+      if (snap.weekLogs) {
+        setWeekLogs(snap.weekLogs);
+        for (const [k, v] of Object.entries(snap.weekLogs)) {
+          dayCacheRef.current[k] = v;
+        }
+        const currentDay = dayRef.current;
+        if (snap.weekLogs[currentDay]) {
+          setEntries(snap.weekLogs[currentDay]);
+        }
+      }
     }
+
+    if (!snap) setDayLoading(true);
+
+    const start = last7Keys[0];
+    const end = last7Keys[last7Keys.length - 1];
+
+    Promise.all([
+      supabase
+        .from('profiles')
+        .select('kcal_goal,protein_goal,available_foods')
+        .eq('id', userId)
+        .maybeSingle(),
+      supabase
+        .from('daily_logs')
+        .select('log_date,entries')
+        .eq('user_id', userId)
+        .or(`log_date.eq.${FAVORITES_DATE},and(log_date.gte.${start},log_date.lte.${end})`),
+    ]).then(async ([profRes, logsRes]) => {
+      if (cancelled) return;
+
+      let profData = profRes.data;
+      if (!profData && !profRes.error && supabase) {
+        const ins = await supabase
+          .from('profiles')
+          .upsert({ id: userId })
+          .select('kcal_goal,protein_goal,available_foods')
+          .single();
+        profData = ins.data;
+      }
+
+      let nextProfile: Profile | undefined;
+      if (profData) {
+        nextProfile = {
+          kcal_goal: profData.kcal_goal || 1700,
+          protein_goal: profData.protein_goal || 180,
+          available_foods: profData.available_foods || '',
+        };
+        setProfile(nextProfile);
+        setGoalKcalInput(String(nextProfile.kcal_goal));
+        setGoalProteinInput(String(nextProfile.protein_goal));
+        setAvailable(nextProfile.available_foods);
+      }
+
+      if (!logsRes.error && Array.isArray(logsRes.data)) {
+        const weekMap: Record<string, Meal[]> = {};
+        for (const k of last7Keys) {
+          weekMap[k] = [];
+          fetchedDaysRef.current.add(k);
+        }
+        let nextFavs: FavoriteMeal[] = [];
+        for (const row of logsRes.data) {
+          const key = String(row.log_date);
+          if (key === FAVORITES_DATE) {
+            if (Array.isArray(row.entries)) nextFavs = row.entries as FavoriteMeal[];
+          } else {
+            weekMap[key] = Array.isArray(row.entries) ? (row.entries as Meal[]) : [];
+          }
+        }
+        for (const [k, v] of Object.entries(weekMap)) {
+          dayCacheRef.current[k] = v;
+        }
+        setFavorites(nextFavs);
+        setWeekLogs(weekMap);
+        const currentDay = dayRef.current;
+        if (last7Keys.includes(currentDay)) {
+          setEntries(weekMap[currentDay] || []);
+        }
+        writeSnapshot(userId, {
+          ...(nextProfile ? { profile: nextProfile } : {}),
+          favorites: nextFavs,
+          weekLogs: weekMap,
+        });
+      }
+      setDayLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, last7Keys]);
+
+  // Day switcher: instant from cache for last 7 days, single query only for older dates
+  useEffect(() => {
+    if (!supabase || !userId) return;
     setEditing(null);
     setDraft(null);
     setConfirmDeleteId(null);
 
-    const { data, error } = await supabase
-      .from('daily_logs')
-      .select('entries')
-      .eq('user_id', session.user.id)
-      .eq('log_date', day)
-      .maybeSingle();
+    const cached = dayCacheRef.current[day];
+    if (cached) {
+      setEntries(cached);
+    }
 
-    if (seq !== loadSeqRef.current) return;
-    setDayLoading(false);
-    if (error) {
-      flashMessage('Erro ao carregar este dia.', 'err');
+    // Already freshly fetched in this session (e.g., bootstrap covered last 7 days)
+    if (fetchedDaysRef.current.has(day)) {
+      setDayLoading(false);
       return;
     }
-    const fetched = (data?.entries as Meal[]) || [];
-    dayCacheRef.current[day] = fetched;
-    setEntries(fetched);
+
+    // For days inside last7Keys on very first render, bootstrap is already fetching them in parallel
     if (last7Keys.includes(day)) {
-      setWeekLogs((prev) => ({ ...prev, [day]: fetched }));
+      return;
     }
-  }, [session, day, flashMessage, last7Keys]);
 
-  const loadProfile = useCallback(async () => {
-    if (!supabase || !session?.user) return;
-    let { data } = await supabase
-      .from('profiles')
-      .select('kcal_goal,protein_goal,available_foods')
-      .eq('id', session.user.id)
-      .maybeSingle();
+    const seq = ++loadSeqRef.current;
+    if (!cached) setDayLoading(true);
 
-    if (!data) {
-      const ins = await supabase
-        .from('profiles')
-        .upsert({ id: session.user.id })
-        .select('kcal_goal,protein_goal,available_foods')
-        .single();
-      data = ins.data;
-    }
-    if (data) {
-      const next: Profile = {
-        kcal_goal: data.kcal_goal || 1700,
-        protein_goal: data.protein_goal || 180,
-        available_foods: data.available_foods || '',
-      };
-      setProfile(next);
-      setGoalKcalInput(String(next.kcal_goal));
-      setGoalProteinInput(String(next.protein_goal));
-      setAvailable(next.available_foods);
-    }
-  }, [session]);
-
-  const loadFavorites = useCallback(async () => {
-    if (!supabase || !session?.user) return;
-    const { data } = await supabase
+    supabase
       .from('daily_logs')
       .select('entries')
-      .eq('user_id', session.user.id)
-      .eq('log_date', FAVORITES_DATE)
-      .maybeSingle();
-    if (Array.isArray(data?.entries)) {
-      setFavorites(data.entries as FavoriteMeal[]);
-    }
-  }, [session]);
-
-  const loadWeek = useCallback(async () => {
-    if (!supabase || !session?.user) return;
-    const start = last7Keys[0];
-    const end = last7Keys[last7Keys.length - 1];
-    const { data } = await supabase
-      .from('daily_logs')
-      .select('log_date,entries')
-      .eq('user_id', session.user.id)
-      .gte('log_date', start)
-      .lte('log_date', end);
-    if (!data) return;
-    const map: Record<string, Meal[]> = {};
-    for (const row of data) {
-      const key = String(row.log_date);
-      const list = Array.isArray(row.entries) ? (row.entries as Meal[]) : [];
-      map[key] = list;
-      dayCacheRef.current[key] = list;
-    }
-    setWeekLogs(map);
-  }, [session, last7Keys]);
-
-  useEffect(() => {
-    if (session) {
-      loadProfile();
-      loadFavorites();
-      loadWeek();
-    }
-  }, [session, loadProfile, loadFavorites, loadWeek]);
-
-  useEffect(() => {
-    if (session) loadDay();
-  }, [session, loadDay]);
+      .eq('user_id', userId)
+      .eq('log_date', day)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (seq !== loadSeqRef.current) return;
+        setDayLoading(false);
+        if (error) {
+          flashMessage('Erro ao carregar este dia.', 'err');
+          return;
+        }
+        const fetched = (data?.entries as Meal[]) || [];
+        dayCacheRef.current[day] = fetched;
+        fetchedDaysRef.current.add(day);
+        setEntries(fetched);
+      });
+  }, [userId, day, last7Keys, flashMessage]);
 
   const totals = useMemo(() => total(entries.flatMap((m) => m.itens)), [entries]);
   const remaining = useMemo(
@@ -565,17 +676,22 @@ export default function Home() {
   }, [remaining.kcal, remaining.p, targetTouched]);
 
   const saveEntries = async (next: Meal[]) => {
-    if (!supabase || !session?.user) return;
+    if (!supabase || !userId) return;
     setEntries(next);
     dayCacheRef.current[day] = next;
+    fetchedDaysRef.current.add(day);
     if (last7Keys.includes(day)) {
-      setWeekLogs((prev) => ({ ...prev, [day]: next }));
+      setWeekLogs((prev) => {
+        const updated = { ...prev, [day]: next };
+        writeSnapshot(userId, { weekLogs: updated });
+        return updated;
+      });
     }
     const { error } = await supabase
       .from('daily_logs')
       .upsert(
         {
-          user_id: session.user.id,
+          user_id: userId,
           log_date: day,
           entries: next,
           updated_at: new Date().toISOString(),
@@ -589,12 +705,13 @@ export default function Home() {
 
   const saveFavoritesList = async (next: FavoriteMeal[]) => {
     setFavorites(next);
-    if (!supabase || !session?.user) return;
+    if (!supabase || !userId) return;
+    writeSnapshot(userId, { favorites: next });
     const { error } = await supabase
       .from('daily_logs')
       .upsert(
         {
-          user_id: session.user.id,
+          user_id: userId,
           log_date: FAVORITES_DATE,
           entries: next,
           updated_at: new Date().toISOString(),
@@ -615,9 +732,10 @@ export default function Home() {
     setProfile(safe);
     setGoalKcalInput(String(safe.kcal_goal));
     setGoalProteinInput(String(safe.protein_goal));
-    if (!supabase || !session?.user) return;
+    if (!supabase || !userId) return;
+    writeSnapshot(userId, { profile: safe });
     const { error } = await supabase.from('profiles').upsert({
-      id: session.user.id,
+      id: userId,
       ...safe,
       updated_at: new Date().toISOString(),
     });
